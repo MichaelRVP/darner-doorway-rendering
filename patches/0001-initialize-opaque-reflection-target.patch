@@ -1,0 +1,97 @@
+diff --git a/README.md b/README.md
+index 52e8355..8097937 100644
+--- a/README.md
++++ b/README.md
+@@ -857,7 +857,7 @@ For logs and tests:
+ | `DARNER_RAM_CHECK` | 0 = off | on (not set) | At the start, the memory sticks' speed is read from the firmware. When desktop DDR4/DDR5 runs at least 200 MT/s under what its sticks are made for (the speed in their part number, e.g. F5-6000..., or the one they report), F2 says so and suggests XMP or EXPO in the BIOS, and the log has a line. Laptops are left out. | Copies to and from the card run at the memory's speed: players saw about 2-3 fps from turning XMP on. |
+ | `DARNER_RAYMISS_KEEP` | 0, 1 | not set: runs with ray tracing on, left out with it off | *Advanced.* Without ray tracing, the reflections' 'missed everything' program gave nearly every ray the sky's light, a white grain on floors seen at a low angle, so it is left out then (water keeps its own). With ray tracing on (software or hardware), it runs, so windows and glass facing the sky show the sky instead of black squares (#309). 1 = always, 0 = never. | None measured. |
+ | `DARNER_RAYMISS_ESTIMATED` | 1 = on | off (not set) | *Advanced.* With the reflection estimate on (`DARNER_AMBIENT_SPECULAR`), the reflections' 'missed everything' program runs for opaque surfaces too, and the estimate replaces its sky light, so those reflections are not left with old pictures (noise on mirrors, glowing patches on floors). Does nothing without the reflection estimate. | Not measured. |
+-| `DARNER_RAYMISS_CLEAR` | 1 = on | off (not set) | *Advanced.* Where the reflections' 'missed everything' program is left out (opaque surfaces, without `DARNER_RAYMISS_KEEP`), its picture is cleared instead, so reflections where nothing was found show nothing rather than leftovers of earlier frames or of other render targets (noise or coloured blocks on shiny surfaces). | Not measured (one clear of a half-size image per dispatch left out). |
++| `DARNER_RAYMISS_CLEAR` | 0 = off, 1 = also try alternate views | clears the known target when tracing is off | *Advanced.* When the opaque miss program is skipped, clear its reflection target to prevent stale pixels from appearing on shiny surfaces. The default requires the known shader binding. | One clear of a half-size image per qualifying dispatch. |
+ | `DARNER_RT_FAULT_KEEP` | 0 = off | on (not set) | *Advanced.* For ray tracing: memory pages that rays found missing are recycled under a budget. 0 uses the old one-time budget of 2,048 pages. | Not measured. |
+ | `DARNER_RT_FAULT_MB` | a number of MB | 1024 MB | *Advanced.* For ray tracing: how much memory may hold pages that rays found missing and that are then brought in for the next frame. | Higher uses more memory. |
+ | `DARNER_RT_RESOLVE` | 1 = on | off (not set) | *Advanced.* Runs the game's ray-tracing resolve shaders even when ray tracing is off. Without ray tracing they shade nothing and only clog the shader compiler, so they are left out by default. | Slower: more shaders to build. |
+diff --git a/crates/darner-gpu/src/draw.rs b/crates/darner-gpu/src/draw.rs
+index 0427c15..fe10dd6 100644
+--- a/crates/darner-gpu/src/draw.rs
++++ b/crates/darner-gpu/src/draw.rs
+@@ -296,9 +296,34 @@ fn miss_left_out(keep: Option<bool>, estimated: impl FnOnce() -> bool) -> bool {
+     }
+ }
+ 
++/// Clear the known opaque miss target by default while tracing is off.
++/// An explicit override also enables the original alternate-view lookup.
++fn miss_clear_policy(setting: Option<&std::ffi::OsStr>, rays_found: bool) -> (bool, bool) {
++    match setting {
++        Some(value) => {
++            let on = value == "1";
++            (on, on)
++        }
++        None => (!rays_found, false),
++    }
++}
++
+ #[cfg(test)]
+ mod miss_tests {
+-    use super::miss_left_out;
++    use super::{miss_clear_policy, miss_left_out};
++    use std::ffi::OsStr;
++
++    #[test]
++    fn the_default_clears_only_the_known_target_with_tracing_off() {
++        assert_eq!(miss_clear_policy(None, false), (true, false));
++        assert_eq!(miss_clear_policy(None, true), (false, false));
++    }
++
++    #[test]
++    fn an_explicit_clear_setting_overrides_the_default() {
++        assert_eq!(miss_clear_policy(Some(OsStr::new("0")), false), (false, false));
++        assert_eq!(miss_clear_policy(Some(OsStr::new("1")), true), (true, true));
++    }
+ 
+     #[test]
+     fn an_explicit_keep_decides_and_the_estimate_is_not_asked() {
+@@ -5635,9 +5660,9 @@ impl State {
+             })
+     }
+ 
+-    /// `DARNER_RAYMISS_CLEAR=1` (off by default): in place of a left-out dispatch of the
+-    /// reflections' miss program ([`Self::sky_miss_left_out`]), its image (`crate::ambient::MISS_LIGHT`,
+-    /// else the first 2D R11G11B10 image among its tables' views) is cleared to zero.
++    /// Clear the known opaque miss target when that dispatch is skipped with tracing off.
++    /// `DARNER_RAYMISS_CLEAR=0` disables the clear. With an explicit value of 1, allow
++    /// the first compatible 2D R11G11B10 image as a fallback for shader variants.
+     ///
+     /// Why: without the ray-tracing structures the miss program is what writes the texels of the
+     /// rays the screen-space passes resolve nothing for (the resolve after it writes only where it
+@@ -5649,7 +5674,10 @@ impl State {
+     /// Port of a fork commit by Leonard Wernke (accfd9fe0); diego's fork commit ab37f19a7 is the
+     /// same fix with a pass of its own, on by default there.
+     fn clear_miss_image(&mut self, list: &HostList, p: &HostPipeline) {
+-        if !crate::asked_for!("DARNER_RAYMISS_CLEAR") {
++        static SETTING: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
++        let setting = SETTING.get_or_init(|| std::env::var_os("DARNER_RAYMISS_CLEAR"));
++        let (clear, allow_alternate_view) = miss_clear_policy(setting.as_deref(), crate::pipeline::rays_found());
++        if !clear {
+             return;
+         }
+         let (slot, offset) = crate::ambient::MISS_LIGHT;
+@@ -5676,6 +5704,9 @@ impl State {
+         // Variants of the program bind the rays' image elsewhere in their
+         // tables (as `ambient` finds): the first 2D R11G11B10 image there.
+         let found = usual.or_else(|| {
++            if !allow_alternate_view {
++                return None;
++            }
+             const R11G11B10_FLOAT: i32 = 26;
+             t.used
+                 .iter()
+@@ -5694,7 +5725,7 @@ impl State {
+             return;
+         };
+         if crate::list::clear_uav_on_host(list, resource as This, desc, crate::list::ClearValues::Float([0.0; 4]), &[]) {
+-            once!("reflections' miss program left out: its image cleared to zero instead (DARNER_RAYMISS_CLEAR=1)");
++            once!("reflections' miss program left out: its image cleared to zero instead (DARNER_RAYMISS_CLEAR)");
+         } else {
+             once!("reflections' miss program left out: its image could not be cleared (not a texture in the unordered state); earlier frames' bytes stay there");
+         }
