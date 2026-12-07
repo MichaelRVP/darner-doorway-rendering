@@ -1,0 +1,105 @@
+diff --git a/crates/darner-gpu/src/pipeline/make.rs b/crates/darner-gpu/src/pipeline/make.rs
+index 40bc0a6..0dbd779 100644
+--- a/crates/darner-gpu/src/pipeline/make.rs
++++ b/crates/darner-gpu/src/pipeline/make.rs
+@@ -1638,8 +1638,7 @@ const MAKING: u8 = 3;
+ /// until the library is open, and while the run makes many pipelines afresh.
+ /// `DARNER_PIPELINE_SLOW=1`: the limit with a warm library too, as before.
+ fn slow_limit() -> usize {
+-    static COLD: OnceLock<usize> = OnceLock::new();
+-    let cold = *COLD.get_or_init(|| (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1));
++    let cold = cold_slow_limit(configured_worker_count());
+     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+     let asked = *ASKED.get_or_init(|| match std::env::var_os("DARNER_PIPELINE_SLOW") {
+         Some(v) if v == "0" => Some(false),
+@@ -1694,7 +1693,7 @@ const QUIET: Duration = Duration::from_secs(2);
+ fn quiet_slow_limit() -> usize {
+     static LIMIT: OnceLock<usize> = OnceLock::new();
+     *LIMIT.get_or_init(|| {
+-        let workers = worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get()));
++        let workers = configured_worker_count();
+         quiet_limit(std::env::var("DARNER_PIPELINE_SLOW_QUIET").ok().as_deref(), workers, slow_limit())
+     })
+ }
+@@ -2169,8 +2168,20 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
+ /// driver compiles each pipeline on one thread, so after a translator change
+ /// thousands of compute pipelines wait on the workers; with a warm library
+ /// they sit idle (two thirds, at most 16, before).
+-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
+-    worker_count_for(asked, processors, false)
++fn configured_worker_count() -> usize {
++    static COUNT: OnceLock<usize> = OnceLock::new();
++    *COUNT.get_or_init(|| {
++        worker_count_for(
++            std::env::var("DARNER_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
++            std::thread::available_parallelism().map_or(2, |n| n.get()),
++            crate::residency::limited_host_ram(),
++        )
++    })
++}
++
++/// Leave most of the configured pool available for current work on cold starts.
++fn cold_slow_limit(workers: usize) -> usize {
++    (workers / 4).max(1)
+ }
+ 
+ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
+@@ -2181,19 +2192,13 @@ fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool)
+     }
+ }
+ 
+-/// Starts the workers ([`worker_count`]) on first use.
++/// Starts the workers ([`configured_worker_count`]) on first use.
+ fn workers() -> bool {
+     static RUNNING: OnceLock<bool> = OnceLock::new();
+     *RUNNING.get_or_init(|| {
+         let mut running = false;
+         crate::indirect::early();
+-        let workers = worker_count_for(
+-            std::env::var("DARNER_PIPELINE_WORKERS")
+-                .ok()
+-                .and_then(|v| v.trim().parse().ok()),
+-            std::thread::available_parallelism().map_or(2, |n| n.get()),
+-            crate::residency::limited_host_ram(),
+-        );
++        let workers = configured_worker_count();
+         tracing::info!(workers, "pipeline workers");
+         GENERAL_WORKERS.store(workers, Ordering::Relaxed);
+         if compute_kept() > 0 {
+@@ -2481,12 +2486,12 @@ mod tests {
+ 
+     #[test]
+     fn worker_count_follows_the_processors_and_the_switch() {
+-        assert_eq!(worker_count(None, 1), 2);
+-        assert_eq!(worker_count(None, 24), 18);
+-        assert_eq!(worker_count(None, 32), 24);
+-        assert_eq!(worker_count(None, 64), 24);
+-        assert_eq!(worker_count(Some(0), 24), 1);
+-        assert_eq!(worker_count(Some(20), 24), 20);
++        assert_eq!(worker_count_for(None, 1, false), 2);
++        assert_eq!(worker_count_for(None, 24, false), 18);
++        assert_eq!(worker_count_for(None, 32, false), 24);
++        assert_eq!(worker_count_for(None, 64, false), 24);
++        assert_eq!(worker_count_for(Some(0), 24, false), 1);
++        assert_eq!(worker_count_for(Some(20), 24, false), 20);
+         assert_eq!(worker_count_for(None, 8, true), 6);
+         assert_eq!(worker_count_for(None, 16, true), 8);
+         assert_eq!(worker_count_for(None, 24, true), 8);
+@@ -3029,6 +3034,17 @@ mod tests {
+         assert_eq!(queue.slow_cap(), quiet_slow_limit());
+     }
+ 
++    #[test]
++    fn slow_caps_follow_a_smaller_configured_pool() {
++        let explicit = worker_count_for(Some(4), 48, false);
++        assert_eq!(cold_slow_limit(explicit), 1);
++        assert_eq!(quiet_limit(Some("3/4"), explicit, cold_slow_limit(explicit)), 3);
++
++        let limited = worker_count_for(None, 48, true);
++        assert_eq!(cold_slow_limit(limited), 2);
++        assert_eq!(quiet_limit(Some("all"), limited, cold_slow_limit(limited)), limited);
++    }
++
+     #[test]
+     fn the_quiet_slow_limit_follows_its_switch() {
+         assert_eq!(quiet_limit(None, 24, 6), 6);
